@@ -33,7 +33,53 @@ jobs:
       - name: Unit tests
         run: ./gradlew testGithubDebugUnitTest --stacktrace
 
-      - name: Assemble performance test release APK
+      # Test APKs must keep the same certificate across builds. Never fall back to a
+      # runner-generated debug key on the trusted performance-test branch.
+      - name: Assemble and verify persistently signed performance test APK
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/test/lazy-vod-perftest'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing required signing secret: $name"
+              exit 1
+            fi
+          done
+
+          umask 077
+          export KEYSTORE_PATH="$RUNNER_TEMP/opentv-perftest.p12"
+          trap 'rm -f "$KEYSTORE_PATH"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          unset KEYSTORE_BASE64
+
+          expected=$(keytool -exportcert -storetype PKCS12 \
+            -keystore "$KEYSTORE_PATH" -alias "$KEY_ALIAS" \
+            -storepass:env KEYSTORE_PASSWORD | sha256sum | cut -d ' ' -f 1)
+          ./gradlew assembleGithubRelease --stacktrace --no-configuration-cache --no-daemon
+
+          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+          [[ -n "$apksigner" ]]
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/github/release/*.apk)
+          [[ ${#apks[@]} -gt 0 ]]
+          for apk in "${apks[@]}"; do
+            actual=$("$apksigner" verify --print-certs "$apk" | awk -F ': ' '/Signer #1 certificate SHA-256 digest:/ {print $2; exit}')
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::APK signing certificate does not match the configured keystore"
+              exit 1
+            fi
+            echo "Verified APK signing certificate SHA-256: $actual"
+          done
+
+      # Untrusted PRs and ordinary builds must not receive repository signing secrets.
+      - name: Assemble debug-signed CI test APK
+        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/test/lazy-vod-perftest'
         run: ./gradlew assembleGithubRelease --stacktrace
 
       - name: Upload performance test APK
