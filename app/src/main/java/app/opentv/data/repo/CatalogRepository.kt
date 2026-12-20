@@ -64,6 +64,9 @@ internal fun distinctByQuality(channels: List<app.opentv.data.model.Channel>): L
 @androidx.compose.runtime.Immutable
 data class GenreGroup<T>(val genre: String, val items: List<T>)
 
+/** Full entities are hydrated only for the displayed home shelves. */
+data class MovieHomeFeeds(val recommended: List<Movie>, val genres: List<GenreGroup<Movie>>)
+
 /**
  * One library entry a person is credited in — a movie or a series — for the Person screen's mixed
  * poster grid. A thin wrapper so the screen can render one grid yet still route a click to the right
@@ -298,6 +301,38 @@ class CatalogRepository(
     /** "Recently Added" series, newest first. Reactive. */
     fun recentlyAddedSeries(limit: Int = 30): Flow<List<Series>> = seriesDao.observeRecentlyAdded(limit)
 
+    /**
+     * Scan lightweight metadata in bounded primary-key pages, off the UI thread. Rank the
+     * complete catalogue, retaining only the items that can appear in the shelves.
+     */
+    suspend fun movieHomeFeeds(profileId: Long): MovieHomeFeeds = withContext(Dispatchers.Default) {
+        val ids = selectMovieFeeds(profileId, recommendationLimit = 30, maxGenres = 12, perGenre = 30)
+        val rows = moviesByIds(ids.allIds())
+        MovieHomeFeeds(
+            recommended = ids.recommended.mapNotNull(rows::get),
+            genres = ids.genres.map { GenreGroup(it.genre, it.items.mapNotNull(rows::get)) },
+        )
+    }
+
+    private suspend fun selectMovieFeeds(
+        profileId: Long?,
+        recommendationLimit: Int,
+        maxGenres: Int,
+        perGenre: Int,
+    ): VodFeedIds {
+        val watched = if (profileId == null || recommendationLimit <= 0) emptySet() else watchedMovieIds(profileId)
+        val affinity = vodAffinity(watched.toList().chunked(500).flatMap { movieDao.feedRowsByIds(it) })
+        val selector = VodHomeSelector(watched, affinity, recommendationLimit, maxGenres, perGenre)
+        val start = System.nanoTime()
+        val scanned = scanVodFeed(movieDao::feedPage, selector::add)
+        return selector.finish().also {
+            Log.i(TAG, "VOD movie feed: scanned=$scanned, selected=${it.allIds().size}, elapsedMs=${(System.nanoTime() - start) / 1_000_000}")
+        }
+    }
+
+    private suspend fun seriesByIds(ids: List<Long>): Map<Long, Series> =
+        ids.distinct().chunked(500).flatMap { seriesDao.byIds(it) }.associateBy { it.id }
+
     /** Every movie, newest first — for a caller that wants to build its own groupings. */
     suspend fun allMovies(): List<Movie> = withContext(Dispatchers.IO) { movieDao.all() }
 
@@ -316,11 +351,23 @@ class CatalogRepository(
      * are split on comma and pipe (see [splitGenres]).
      */
     suspend fun moviesByGenre(maxGenres: Int = 12, perGenre: Int = 30): List<GenreGroup<Movie>> =
-        withContext(Dispatchers.IO) { groupByGenre(movieDao.all(), Movie::genre, maxGenres, perGenre) }
+        withContext(Dispatchers.Default) {
+            val ids = selectMovieFeeds(null, recommendationLimit = 0, maxGenres = maxGenres, perGenre = perGenre)
+            val rows = moviesByIds(ids.allIds())
+            ids.genres.map { GenreGroup(it.genre, it.items.mapNotNull(rows::get)) }
+        }
 
     /** Series grouped by genre for the by-genre home rows. See [moviesByGenre]. */
     suspend fun seriesByGenre(maxGenres: Int = 12, perGenre: Int = 30): List<GenreGroup<Series>> =
-        withContext(Dispatchers.IO) { groupByGenre(seriesDao.all(), Series::genre, maxGenres, perGenre) }
+        withContext(Dispatchers.Default) {
+            val selector = VodHomeSelector(maxGenres = maxGenres, perGenre = perGenre)
+            val start = System.nanoTime()
+            val scanned = scanVodFeed(seriesDao::feedPage, selector::add)
+            val ids = selector.finish()
+            Log.i(TAG, "VOD series feed: scanned=$scanned, selected=${ids.allIds().size}, elapsedMs=${(System.nanoTime() - start) / 1_000_000}")
+            val rows = seriesByIds(ids.allIds())
+            ids.genres.map { GenreGroup(it.genre, it.items.mapNotNull(rows::get)) }
+        }
 
     /**
      * Movies grouped by genre from an ALREADY-LOADED list — the single-scan path the home screen
@@ -344,7 +391,11 @@ class CatalogRepository(
      * only watched movies that carry no genre — it falls back to top-rated, then recently-added.
      */
     suspend fun recommendedMovies(profileId: Long, limit: Int = 30): List<Movie> =
-        withContext(Dispatchers.IO) { recommendFrom(movieDao.all(), watchedMovieIds(profileId), limit) }
+        withContext(Dispatchers.Default) {
+            val ids = selectMovieFeeds(profileId, recommendationLimit = limit, maxGenres = 0, perGenre = 0)
+            val rows = moviesByIds(ids.recommended)
+            ids.recommended.mapNotNull(rows::get)
+        }
 
     /**
      * "Recommended for you" from an ALREADY-LOADED movie list — the single-scan path (see
@@ -396,23 +447,16 @@ class CatalogRepository(
      * same-source titles preferred, the film itself excluded. Falls back to other titles in the
      * same source/category when the movie has no genre metadata to match on.
      */
-    suspend fun moreLikeThis(movie: Movie, limit: Int = 20): List<Movie> = withContext(Dispatchers.IO) {
+    suspend fun moreLikeThis(movie: Movie, limit: Int = 20): List<Movie> = withContext(Dispatchers.Default) {
         val genres = splitGenres(movie.genre).toSet()
         if (genres.isEmpty()) {
             return@withContext movieDao.similarByCategory(movie.sourceId, movie.categoryId, movie.id, limit)
         }
-        movieDao.all().asSequence()
-            .filter { it.id != movie.id }
-            .map { it to sharedGenreCount(it.genre, genres) }
-            .filter { it.second > 0 }
-            .sortedWith(
-                compareByDescending<Pair<Movie, Int>> { it.second }
-                    .thenByDescending { it.first.sourceId == movie.sourceId }
-                    .thenByDescending { it.first.rating ?: -1.0 },
-            )
-            .map { it.first }
-            .take(limit)
-            .toList()
+        val selector = VodRelatedSelector(movie.id, movie.sourceId, genres, limit)
+        scanVodFeed(movieDao::feedPage, selector::add)
+        val ids = selector.ids()
+        val rows = moviesByIds(ids)
+        ids.mapNotNull(rows::get)
     }
 
     // ---- Related by person (Plex-style "click an actor / director") ----------------------------
@@ -458,23 +502,16 @@ class CatalogRepository(
         }
 
     /** "More Like This" for a series. See [moreLikeThis]. */
-    suspend fun moreLikeThisSeries(series: Series, limit: Int = 20): List<Series> = withContext(Dispatchers.IO) {
+    suspend fun moreLikeThisSeries(series: Series, limit: Int = 20): List<Series> = withContext(Dispatchers.Default) {
         val genres = splitGenres(series.genre).toSet()
         if (genres.isEmpty()) {
             return@withContext seriesDao.similarByCategory(series.sourceId, series.categoryId, series.id, limit)
         }
-        seriesDao.all().asSequence()
-            .filter { it.id != series.id }
-            .map { it to sharedGenreCount(it.genre, genres) }
-            .filter { it.second > 0 }
-            .sortedWith(
-                compareByDescending<Pair<Series, Int>> { it.second }
-                    .thenByDescending { it.first.sourceId == series.sourceId }
-                    .thenByDescending { it.first.rating ?: -1.0 },
-            )
-            .map { it.first }
-            .take(limit)
-            .toList()
+        val selector = VodRelatedSelector(series.id, series.sourceId, genres, limit)
+        scanVodFeed(seriesDao::feedPage, selector::add)
+        val ids = selector.ids()
+        val rows = seriesByIds(ids)
+        ids.mapNotNull(rows::get)
     }
 
     /**
