@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, test/lazy-vod-perftest]
   pull_request:
   workflow_dispatch:
 
@@ -31,16 +31,16 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Unit tests
-        run: ./gradlew test --stacktrace
+        run: ./gradlew testGithubDebugUnitTest --stacktrace
 
-      - name: Assemble debug APK
-        run: ./gradlew assembleGithubDebug assemblePlayDebug --stacktrace
+      - name: Assemble performance test release APK
+        run: ./gradlew assembleGithubRelease --stacktrace
 
-      - name: Upload debug APK
+      - name: Upload performance test APK
         uses: actions/upload-artifact@v4
         with:
-          name: opentv-debug-apk
-          path: app/build/outputs/apk/github/debug/*.apk
+          name: opentv-perftest-apk
+          path: app/build/outputs/apk/github/release/*.apk
           if-no-files-found: error
 
       - name: Upload test reports

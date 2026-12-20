@@ -11,11 +11,11 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "app.opentv"
+        applicationId = "app.opentv.perftest"
         minSdk = 23
         targetSdk = 36
         versionCode = 38
-        versionName = "0.15.1"
+        versionName = "0.15.1-perftest"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
