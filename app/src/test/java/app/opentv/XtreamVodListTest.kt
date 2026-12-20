@@ -236,4 +236,45 @@ class XtreamVodListTest {
         }
         assertThat(e).hasMessageThat().contains("not a valid catalogue")
     }
+
+    @Test
+    fun `large array is delivered in bounded batches without missing rows`() = runBlocking<Unit> {
+        val total = 50_123
+        body = (1..total).joinToString(prefix = "[", postfix = "]") {
+            """{"stream_id":$it,"name":"Movie $it"}"""
+        }
+        var expected = 1
+        var maxBatch = 0
+        api.moviesInBatches(source, batchSize = 500) { batch ->
+            maxBatch = maxOf(maxBatch, batch.size)
+            for (movie in batch) {
+                assertThat(movie.streamId).isEqualTo((expected++).toString())
+            }
+        }
+        assertThat(expected - 1).isEqualTo(total)
+        assertThat(maxBatch).isEqualTo(500)
+    }
+
+    @Test
+    fun `series batch sink works with wrapped responses`() = runBlocking<Unit> {
+        body = """{"data":[{"series_id":"1","name":"A"},{"series_id":"2","name":"B"},{"series_id":"3","name":"C"}]}"""
+        val sizes = mutableListOf<Int>()
+        api.seriesInBatches(source, batchSize = 2) { sizes += it.size }
+        assertThat(sizes).containsExactly(2, 1).inOrder()
+    }
+
+    @Test
+    fun `sink failure is propagated and stops parsing`() {
+        body = """[{"stream_id":"1","name":"A"},{"stream_id":"2","name":"B"}]"""
+        var deliveries = 0
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking {
+                api.moviesInBatches(source, batchSize = 1) {
+                    deliveries++
+                    error("Stop writing")
+                }
+            }
+        }
+        assertThat(deliveries).isEqualTo(1)
+    }
 }

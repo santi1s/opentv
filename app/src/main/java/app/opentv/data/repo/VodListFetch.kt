@@ -61,7 +61,7 @@ data class VodSyncReport(val movies: VodFailure?, val series: VodFailure?) {
      * plain "the provider has none") is as good as it is going to get for the next twelve hours.
      */
     val canStampFresh: Boolean
-        get() = listOfNotNull(movies, series).none { it.transient || it.partial }
+        get() = listOfNotNull(movies, series).none { it.transient || it.partial || it.kind == VodFailure.Kind.TOO_LARGE }
 }
 
 /** How long the per-category fallback may spend on one kind (movies, or series) in total. */
@@ -182,6 +182,99 @@ internal suspend fun <T> fetchVodList(
     } else {
         VodListResult(merged, null)
     }
+}
+
+
+/** A streamed sync reports its outcome without retaining the entities it has already persisted. */
+internal data class VodBatchResult(val count: Int, val failure: VodFailure?)
+
+private class VodBatchWriteException(cause: Exception) : Exception(cause)
+
+/**
+ * The production sync uses a serial, backpressured sink instead of accumulating lists.
+ * Only provider IDs are retained for first-wins deduplication (including overlapping categories).
+ * A failed response may already have committed batches; never delete cached rows or stamp an
+ * incomplete download as fresh. A write failure must not be interpreted as a provider failure.
+ */
+internal suspend fun <T> fetchVodBatches(
+    categoryIds: List<String>,
+    full: suspend (suspend (List<T>) -> Unit) -> Unit,
+    perCategory: suspend (String, suspend (List<T>) -> Unit) -> Unit,
+    idOf: (T) -> String,
+    persist: suspend (List<T>) -> Unit,
+    budgetMillis: Long = CATEGORY_FALLBACK_BUDGET_MILLIS,
+    maxStreak: Int = CATEGORY_FALLBACK_MAX_STREAK,
+): VodBatchResult {
+    val seen = HashSet<String>()
+    var count = 0
+    val sink: suspend (List<T>) -> Unit = { batch ->
+        val fresh = batch.filter { seen.add(idOf(it)) }
+        if (fresh.isNotEmpty()) {
+            try {
+                persist(fresh)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw VodBatchWriteException(e)
+            }
+            count += fresh.size
+        }
+    }
+
+    var fullFailure: VodFailure? = null
+    try {
+        full(sink)
+        if (count > 0) return VodBatchResult(count, null)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: VodBatchWriteException) {
+        return VodBatchResult(count, describeVodFailure(e.cause ?: e).copy(partial = true))
+    } catch (e: Exception) {
+        fullFailure = describeVodFailure(e)
+    }
+
+    val ids = categoryIds.distinct()
+    if (ids.isEmpty() || fullFailure?.kind == VodFailure.Kind.REFUSED) {
+        return VodBatchResult(count, fullFailure?.let { it.copy(partial = count > 0) })
+    }
+
+    var loaded = 0
+    var firstFailure: VodFailure? = null
+    var streakKind: VodFailure.Kind? = null
+    var streak = 0
+    val finishedInTime = try {
+        withTimeoutOrNull(budgetMillis) {
+            for (id in ids) {
+                try {
+                    perCategory(id, sink)
+                    loaded++
+                    streakKind = null
+                    streak = 0
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: VodBatchWriteException) {
+                    throw e
+                } catch (e: Exception) {
+                    val failure = describeVodFailure(e)
+                    if (firstFailure == null) firstFailure = failure
+                    if (streakKind == failure.kind) streak++ else {
+                        streakKind = failure.kind
+                        streak = 1
+                    }
+                    if (failure.kind == VodFailure.Kind.REFUSED || streak >= maxStreak) break
+                }
+            }
+            true
+        } ?: false
+    } catch (e: VodBatchWriteException) {
+        return VodBatchResult(count, describeVodFailure(e.cause ?: e).copy(partial = true))
+    }
+    if (loaded == ids.size && finishedInTime) return VodBatchResult(count, null)
+    val failure = firstFailure ?: fullFailure ?: VodFailure(
+        if (!finishedInTime) VodFailure.Kind.TIMEOUT else VodFailure.Kind.SERVER,
+    )
+    // Even a single failed category leaves the sync incomplete; preserve data and retry later.
+    return VodBatchResult(count, failure.copy(partial = true))
 }
 
 /** Sorts an exception from a list call into something a person can be told. */
