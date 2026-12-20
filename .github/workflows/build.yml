@@ -74,7 +74,7 @@ jobs:
             # signature first, then compare the normalized set of signer digests.
             report=$("$apksigner" verify --print-certs "$apk")
             actual=$(printf '%s\n' "$report" | awk '
-              /^Signer (#[0-9]+|\(.*\)) certificate SHA-256 digest:/ {
+              /^(V[0-9]+(\.[0-9]+)? )?Signer( #[0-9]+| \([^)]*\))?:?[[:space:]]+certificate SHA-256 digest:/ {
                 sub(/^.*digest:[[:space:]]*/, "")
                 gsub(/[[:space:]:]/, "")
                 print tolower($0)
