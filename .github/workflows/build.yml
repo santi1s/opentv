@@ -61,7 +61,8 @@ jobs:
           expected=$(keytool -exportcert -storetype PKCS12 \
             -keystore "$KEYSTORE_PATH" -alias "$KEY_ALIAS" \
             -storepass:env KEYSTORE_PASSWORD | sha256sum | cut -d ' ' -f 1)
-          ./gradlew assembleGithubRelease --stacktrace --no-configuration-cache --no-daemon
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          ./gradlew assembleGithubRelease --stacktrace --no-configuration-cache --no-build-cache --no-daemon
 
           apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
           [[ -n "$apksigner" ]]
@@ -69,9 +70,20 @@ jobs:
           apks=(app/build/outputs/apk/github/release/*.apk)
           [[ ${#apks[@]} -gt 0 ]]
           for apk in "${apks[@]}"; do
-            actual=$("$apksigner" verify --print-certs "$apk" | awk -F ': ' '/Signer #1 certificate SHA-256 digest:/ {print $2; exit}')
-            if [[ "$actual" != "$expected" ]]; then
+            # SDK versions vary in signer labels and whitespace padding. Verify the
+            # signature first, then compare the normalized set of signer digests.
+            report=$("$apksigner" verify --print-certs "$apk")
+            actual=$(printf '%s\n' "$report" | awk '
+              /^Signer (#[0-9]+|\(.*\)) certificate SHA-256 digest:/ {
+                sub(/^.*digest:[[:space:]]*/, "")
+                gsub(/[[:space:]:]/, "")
+                print tolower($0)
+              }' | sort -u)
+            if [[ ! "$actual" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
               echo "::error::APK signing certificate does not match the configured keystore"
+              echo "Expected public certificate SHA-256: $expected"
+              printf 'Detected public certificate SHA-256: %s\n' "$actual"
+              printf '%s\n' "$report"
               exit 1
             fi
             echo "Verified APK signing certificate SHA-256: $actual"
