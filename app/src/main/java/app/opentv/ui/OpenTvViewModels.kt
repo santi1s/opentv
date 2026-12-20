@@ -1441,6 +1441,7 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     val vodLoading: StateFlow<Boolean> = _vodLoading.asStateFlow()
 
     @Volatile private var vodRequested = false
+    private val vodUiSyncMutex = Mutex()
 
     // Why the last load could not fetch movies / shows, per source, when it could not. A source
     // that loaded (even to an empty list) has no entry, so the screens keep their plain "no
@@ -1481,49 +1482,55 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun syncVodIfStale(force: Boolean) {
-        val now = System.currentTimeMillis()
+        // Ignore overlapping refresh actions instead of queuing another full download.
+        if (!vodUiSyncMutex.tryLock()) return
+        try {
+            val now = System.currentTimeMillis()
 
-        val sources = try {
-            graph.sourceRepository.enabled()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            // Not knowing which providers there are is not the same as them having no movies.
-            sourceListFailure.value = describeVodFailure(t)
-            return
-        }
-        sourceListFailure.value = null
-
-        // Warm-launch fast path. The catalogue is persisted in Room, so once it has been fetched
-        // there is no reason to re-download and re-upsert a 40k-title list on every launch — that
-        // was both the multi-minute "Loading movies & shows…" and the bandwidth hog that starved
-        // the live preview into buffering. Only sources whose stamp has lapsed are fetched; the
-        // stamp is per source so one provider that keeps failing does not drag the others along.
-        val due = if (force) sources else sources.filter { source ->
-            val last = settings.vodSyncedAtMillis(source.id)
-            !(last > 0 && now - last < VOD_TTL_MILLIS)
-        }
-        if (due.isEmpty()) {
-            loadHomeFeeds()
-            return
-        }
-
-        _vodLoading.value = true
-        StatusBus.during("Loading movies & shows…") {
-            for (source in due) {
-                // Never throws; null for a source kind with no VOD here.
-                val report = graph.catalogRepository.syncVod(source, now)
-                movieFailures.value = movieFailures.value.withFailure(source.id, report?.movies)
-                seriesFailures.value = seriesFailures.value.withFailure(source.id, report?.series)
-                // Stamp unless a retry might do better (a timeout, no connection, or a fallback
-                // that left most categories out). A provider that simply has no movies or series
-                // is stamped like any other, so it is not re-fetched on every launch.
-                if (report == null || report.canStampFresh) settings.setVodSyncedAtMillis(source.id, now)
+            val sources = try {
+                graph.sourceRepository.enabled()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                // Not knowing which providers there are is not the same as them having no movies.
+                sourceListFailure.value = describeVodFailure(t)
+                return
             }
+            sourceListFailure.value = null
+
+            // Warm-launch fast path. The catalogue is persisted in Room, so once it has been fetched
+            // there is no reason to re-download and re-upsert a 40k-title list on every launch — that
+            // was both the multi-minute "Loading movies & shows…" and the bandwidth hog that starved
+            // the live preview into buffering. Only sources whose stamp has lapsed are fetched; the
+            // stamp is per source so one provider that keeps failing does not drag the others along.
+            val due = if (force) sources else sources.filter { source ->
+                val last = settings.vodSyncedAtMillis(source.id)
+                !(last > 0 && now - last < VOD_TTL_MILLIS)
+            }
+            if (due.isEmpty()) {
+                loadHomeFeeds()
+                return
+            }
+
+            _vodLoading.value = true
+            StatusBus.during("Loading movies & shows…") {
+                for (source in due) {
+                    // Never throws; null for a source kind with no VOD here.
+                    val report = graph.catalogRepository.syncVod(source, now)
+                    movieFailures.value = movieFailures.value.withFailure(source.id, report?.movies)
+                    seriesFailures.value = seriesFailures.value.withFailure(source.id, report?.series)
+                    // Stamp unless a retry might do better (a timeout, no connection, or a fallback
+                    // that left most categories out). A provider that simply has no movies or series
+                    // is stamped like any other, so it is not re-fetched on every launch.
+                    if (report == null || report.canStampFresh) settings.setVodSyncedAtMillis(source.id, now)
+                }
+            }
+            // The catalogue may have grown — recompute the computed home rows off the fresh data.
+            loadHomeFeeds()
+        } finally {
+            _vodLoading.value = false
+            vodUiSyncMutex.unlock()
         }
-        _vodLoading.value = false
-        // The catalogue may have grown — recompute the computed home rows off the fresh data.
-        loadHomeFeeds()
     }
 
     // ---- VOD search (shared by the unified search screen) --------------------------------------

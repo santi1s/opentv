@@ -14,6 +14,14 @@ import app.opentv.data.model.Series
 import app.opentv.data.model.Source
 import app.opentv.data.model.StreamKind
 import java.io.InputStream
+import java.io.PushbackInputStream
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.DecodeSequenceMode
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.decodeToSequence
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -146,89 +154,168 @@ class XtreamApi(
      * with nothing when asked for every title at once, yet answer category by category; see
      * [app.opentv.data.repo.fetchVodList].
      */
-    suspend fun movies(source: Source, categoryId: String? = null): List<Movie> = withContext(Dispatchers.IO) {
-        val body = try {
-            getJson(source, "get_vod_streams") { url ->
-                if (categoryId != null) url.addQueryParameter("category_id", categoryId)
-            }
-        } catch (e: XtreamException) {
-            // A panel without this action has nothing of this kind for the account.
-            if (e.notOffered) return@withContext emptyList()
-            throw e
-        }
-        var dropped = 0
-        val rows = vodListRows(body, "get_vod_streams").mapNotNull { element ->
-            val obj = element.jsonObjectOrNull ?: return@mapNotNull null.also { dropped++ }
-            // A row with no id cannot be played — there is nothing to put in its URL.
-            val streamId = (obj["stream_id"] ?: obj["id"]).asStringOrNull
-                ?: return@mapNotNull null.also { dropped++ }
-            val name = obj.titleOrNull() ?: return@mapNotNull null.also { dropped++ }
-            val extension = obj["container_extension"].asStringOrNull?.takeIf { it.isNotBlank() }
-            Movie(
-                sourceId = source.id,
-                streamId = streamId,
-                name = name,
-                categoryId = obj["category_id"].asStringOrNull,
-                posterUrl = obj["stream_icon"].asStringOrNull?.takeIf { it.isNotBlank() },
-                rating = obj["rating"].asDoubleOrNull,
-                year = obj["year"].asIntOrNull,
-                plot = obj["plot"].asStringOrNull,
-                durationSeconds = obj["duration_secs"].asIntOrNull,
-                containerExtension = extension,
-                streamUrl = vodStreamUrl(source, streamId, extension),
-                addedMillis = obj["added"].asLongOrNull?.times(1000) ?: 0L,
-                // Rich metadata is best-effort here: the streams list carries it on some panels
-                // and not others. Whatever is missing is back-filled from get_vod_info on the
-                // first detail open. See asBackdropUrl for the array-or-string handling.
-                backdropUrl = obj.asBackdropUrl("movie_image", "cover_big"),
-                cast = obj["cast"].asStringOrNull ?: obj["actors"].asStringOrNull,
-                director = obj["director"].asStringOrNull,
-                genre = obj["genre"].asStringOrNull,
-                tmdbId = obj["tmdb_id"].asStringOrNull ?: obj["tmdb"].asStringOrNull,
-            )
-        }
-        logDropped("get_vod_streams", dropped, rows.size)
-        rows
+    suspend fun movies(source: Source, categoryId: String? = null): List<Movie> =
+        buildList { moviesInBatches(source, categoryId) { addAll(it) } }
+
+    /** The sync path consumes each batch before parsing the next; no full entity list is retained. */
+    suspend fun moviesInBatches(
+        source: Source,
+        categoryId: String? = null,
+        batchSize: Int = 500,
+        consume: suspend (List<Movie>) -> Unit,
+    ) = readVodBatches(source, "get_vod_streams", categoryId, batchSize, { moviesRow(source, it) }, consume)
+
+    private fun moviesRow(source: Source, element: JsonElement): Movie? {
+        val obj = element.jsonObjectOrNull ?: return null
+        // A row with no id cannot be played — there is nothing to put in its URL.
+        val streamId = (obj["stream_id"] ?: obj["id"]).asStringOrNull
+            ?: return null
+        val name = obj.titleOrNull() ?: return null
+        val extension = obj["container_extension"].asStringOrNull?.takeIf { it.isNotBlank() }
+        return Movie(
+            sourceId = source.id,
+            streamId = streamId,
+            name = name,
+            categoryId = obj["category_id"].asStringOrNull,
+            posterUrl = obj["stream_icon"].asStringOrNull?.takeIf { it.isNotBlank() },
+            rating = obj["rating"].asDoubleOrNull,
+            year = obj["year"].asIntOrNull,
+            plot = obj["plot"].asStringOrNull,
+            durationSeconds = obj["duration_secs"].asIntOrNull,
+            containerExtension = extension,
+            streamUrl = vodStreamUrl(source, streamId, extension),
+            addedMillis = obj["added"].asLongOrNull?.times(1000) ?: 0L,
+            // Rich metadata is best-effort here: the streams list carries it on some panels
+            // and not others. Whatever is missing is back-filled from get_vod_info on the
+            // first detail open. See asBackdropUrl for the array-or-string handling.
+            backdropUrl = obj.asBackdropUrl("movie_image", "cover_big"),
+            cast = obj["cast"].asStringOrNull ?: obj["actors"].asStringOrNull,
+            director = obj["director"].asStringOrNull,
+            genre = obj["genre"].asStringOrNull,
+            tmdbId = obj["tmdb_id"].asStringOrNull ?: obj["tmdb"].asStringOrNull,
+        )
     }
 
     /** The series list, whole or for one category. Same contract as [movies]. */
-    suspend fun series(source: Source, categoryId: String? = null): List<Series> = withContext(Dispatchers.IO) {
-        val body = try {
-            getJson(source, "get_series") { url ->
-                if (categoryId != null) url.addQueryParameter("category_id", categoryId)
+    suspend fun series(source: Source, categoryId: String? = null): List<Series> =
+        buildList { seriesInBatches(source, categoryId) { addAll(it) } }
+
+    /** The sync path consumes each batch before parsing the next; no full entity list is retained. */
+    suspend fun seriesInBatches(
+        source: Source,
+        categoryId: String? = null,
+        batchSize: Int = 500,
+        consume: suspend (List<Series>) -> Unit,
+    ) = readVodBatches(source, "get_series", categoryId, batchSize, { seriesRow(source, it) }, consume)
+
+    private fun seriesRow(source: Source, element: JsonElement): Series? {
+        val obj = element.jsonObjectOrNull ?: return null
+        // Most panels say series_id; a few reuse the plain "id" the info call takes.
+        val seriesId = (obj["series_id"] ?: obj["id"]).asStringOrNull
+            ?: return null
+        val name = obj.titleOrNull() ?: return null
+        return Series(
+            sourceId = source.id,
+            seriesId = seriesId,
+            name = name,
+            categoryId = obj["category_id"].asStringOrNull,
+            posterUrl = obj["cover"].asStringOrNull?.takeIf { it.isNotBlank() },
+            rating = obj["rating"].asDoubleOrNull,
+            year = obj["year"].asIntOrNull ?: obj["releaseDate"].asStringOrNull?.take(4)?.toIntOrNull(),
+            plot = obj["plot"].asStringOrNull,
+            addedMillis = obj["last_modified"].asLongOrNull?.times(1000) ?: 0L,
+            // get_series carries most of this inline on the majority of panels; anything
+            // missing is back-filled from get_series_info on the first detail open.
+            backdropUrl = obj.asBackdropUrl("cover_big", "cover"),
+            cast = obj["cast"].asStringOrNull ?: obj["actors"].asStringOrNull,
+            genre = obj["genre"].asStringOrNull,
+            tmdbId = obj["tmdb_id"].asStringOrNull ?: obj["tmdb"].asStringOrNull,
+        )
+    }
+
+    /**
+     * Stream the standard array response one row at a time. Keep the existing tolerant
+     * object/wrapper decoder for non-array panels; that uncommon shape still needs a JSON tree.
+     * Each batch is handed off synchronously, providing backpressure to the parser.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    private suspend fun <T> readVodBatches(
+        source: Source,
+        action: String,
+        categoryId: String?,
+        batchSize: Int,
+        map: (JsonElement) -> T?,
+        consume: suspend (List<T>) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        require(batchSize > 0)
+        val builder = endpoint(source, "player_api.php").newBuilder()
+            .addQueryParameter("username", source.username.orEmpty())
+            .addQueryParameter("password", source.password.orEmpty())
+            .addQueryParameter("action", action)
+        if (categoryId != null) builder.addQueryParameter("category_id", categoryId)
+        http.newCall(request(source, builder.build())).execute().use { response ->
+            if (!response.isSuccessful) {
+                val rootStatus = if (response.code == 404) probeAddress(source) else null
+                if (response.code == 404 && rootStatus != null && rootStatus < 500) return@withContext
+                throw XtreamException(
+                    describeHttpFailure(response.code, rootStatus),
+                    refused = response.code == 401 || response.code == 403,
+                )
             }
-        } catch (e: XtreamException) {
-            // A panel without this action has nothing of this kind for the account.
-            if (e.notOffered) return@withContext emptyList()
-            throw e
+            val body = response.body ?: throw XtreamException("The server returned an empty response.")
+            PushbackInputStream(body.byteStream().buffered(), 3).use { input ->
+                // Consume an optional UTF-8 BOM, then peek the first non-whitespace byte.
+                val prefix = ByteArray(3)
+                var n = 0
+                while (n < prefix.size) {
+                    val read = input.read(prefix, n, prefix.size - n)
+                    if (read < 0) break
+                    n += read
+                }
+                if (n != 3 || !prefix.contentEquals(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))) {
+                    input.unread(prefix, 0, n)
+                }
+                var first = input.read()
+                while (first == 32 || first == 9 || first == 10 || first == 13) first = input.read()
+                if (first < 0) throw XtreamException("The server returned an empty response.")
+                input.unread(first)
+                var batch = ArrayList<T>(batchSize)
+                var dropped = 0
+                var kept = 0
+                val rows = try {
+                    if (first == '['.code) {
+                        json.decodeToSequence<JsonElement>(input, DecodeSequenceMode.ARRAY_WRAPPED)
+                    } else {
+                        vodListRows(json.decodeFromStream<JsonElement>(input), action).asSequence()
+                    }
+                } catch (e: SerializationException) {
+                    throw XtreamException("The server replied with something that is not a valid catalogue. Check the address and port are correct.", e)
+                }
+                val iterator = rows.iterator()
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val element = try {
+                        if (!iterator.hasNext()) break
+                        iterator.next()
+                    } catch (e: SerializationException) {
+                        throw XtreamException("The server replied with something that is not a valid catalogue. Check the address and port are correct.", e)
+                    }
+                    val item = map(element)
+                    if (item == null) {
+                        dropped++
+                        continue
+                    }
+                    batch.add(item)
+                    kept++
+                    if (batch.size == batchSize) {
+                        consume(batch)
+                        batch = ArrayList(batchSize)
+                    }
+                }
+                if (batch.isNotEmpty()) consume(batch)
+                logDropped(action, dropped, kept)
+            }
         }
-        var dropped = 0
-        val rows = vodListRows(body, "get_series").mapNotNull { element ->
-            val obj = element.jsonObjectOrNull ?: return@mapNotNull null.also { dropped++ }
-            // Most panels say series_id; a few reuse the plain "id" the info call takes.
-            val seriesId = (obj["series_id"] ?: obj["id"]).asStringOrNull
-                ?: return@mapNotNull null.also { dropped++ }
-            val name = obj.titleOrNull() ?: return@mapNotNull null.also { dropped++ }
-            Series(
-                sourceId = source.id,
-                seriesId = seriesId,
-                name = name,
-                categoryId = obj["category_id"].asStringOrNull,
-                posterUrl = obj["cover"].asStringOrNull?.takeIf { it.isNotBlank() },
-                rating = obj["rating"].asDoubleOrNull,
-                year = obj["year"].asIntOrNull ?: obj["releaseDate"].asStringOrNull?.take(4)?.toIntOrNull(),
-                plot = obj["plot"].asStringOrNull,
-                addedMillis = obj["last_modified"].asLongOrNull?.times(1000) ?: 0L,
-                // get_series carries most of this inline on the majority of panels; anything
-                // missing is back-filled from get_series_info on the first detail open.
-                backdropUrl = obj.asBackdropUrl("cover_big", "cover"),
-                cast = obj["cast"].asStringOrNull ?: obj["actors"].asStringOrNull,
-                genre = obj["genre"].asStringOrNull,
-                tmdbId = obj["tmdb_id"].asStringOrNull ?: obj["tmdb"].asStringOrNull,
-            )
-        }
-        logDropped("get_series", dropped, rows.size)
-        rows
     }
 
     /**

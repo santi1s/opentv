@@ -42,6 +42,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -146,6 +148,8 @@ class CatalogRepository(
 
     /** TMDB back-fill for VOD detail pages, gated on a user-supplied key. See [TmdbClient]. */
     private val tmdb = TmdbClient(http, settings)
+    // All VOD entry points share this lock; never parse two catalogues at once.
+    private val vodSyncMutex = Mutex()
 
     sealed interface SyncResult {
         data class Success(
@@ -787,7 +791,7 @@ class CatalogRepository(
             throw e
         } catch (t: Throwable) {
             Log.w(TAG, "VOD sync failed for source ${source.id}", t)
-            val failure = describeVodFailure(t)
+            val failure = describeVodFailure(t).copy(partial = true)
             VodSyncReport(failure, failure)
         }
     }
@@ -869,59 +873,62 @@ class CatalogRepository(
      * Movies and series for one Xtream source. Returns what could not be loaded, so the Movies
      * and Shows screens can tell "the provider has none" apart from "the provider would not say".
      */
-    private suspend fun syncXtreamVod(source: Source, nowUtcMillis: Long): VodSyncReport {
-        // VOD is optional: plenty of accounts have live TV only, and a 404 on get_vod_streams
-        // must not cost the user their channel list. Movies and series are gated independently so
-        // a user who only turned off, say, Series still gets their movie library refreshed.
-        val moviesOn = settings.moviesEnabled.value && source.syncMovies
-        val seriesOn = settings.seriesEnabled.value && source.syncSeries
-        if (!moviesOn && !seriesOn) return VodSyncReport(null, null)
+    private suspend fun syncXtreamVod(source: Source, nowUtcMillis: Long): VodSyncReport =
+        vodSyncMutex.withLock {
+            val moviesOn = settings.moviesEnabled.value && source.syncMovies
+            val seriesOn = settings.seriesEnabled.value && source.syncSeries
+            val movieResult = if (moviesOn) {
+                val categories = try {
+                    api.movieCategories(source)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Movie categories failed for source ${source.id}", e)
+                    emptyList()
+                }
+                if (categories.isNotEmpty()) categoryDao.upsertAll(categories)
+                fetchVodBatches<Movie>(
+                    categoryIds = categories.map { it.id },
+                    full = { sink -> api.moviesInBatches(source, consume = sink) },
+                    perCategory = { id, sink ->
+                        api.moviesInBatches(source, id) { batch ->
+                            sink(batch.map { if (it.categoryId == null) it.copy(categoryId = id) else it })
+                        }
+                    },
+                    idOf = { it.streamId },
+                    persist = { movieDao.upsertAll(it) },
+                )
+            } else VodBatchResult(0, null)
+            movieResult.failure?.let { Log.w(TAG, "Movies failed for source ${source.id}: $it") }
+            Log.i(TAG, "VOD movie sync: source=${source.id}, persisted=${movieResult.count}")
 
-        // Categories are best-effort: without them titles still list, just ungrouped — and the
-        // per-category fallback below simply has nothing to fall back on.
-        val movieCategories =
-            if (moviesOn) runCatching { api.movieCategories(source) }
-                .onFailure { Log.w(TAG, "Movie categories failed for source ${source.id}", it) }
-                .getOrDefault(emptyList())
-            else emptyList()
-        val movies =
-            if (moviesOn) fetchVodList(
-                categoryIds = movieCategories.map { it.id },
-                full = { api.movies(source) },
-                perCategory = { id ->
-                    api.movies(source, id).map { if (it.categoryId == null) it.copy(categoryId = id) else it }
-                },
-                idOf = { it.streamId },
-                label = "movies for source ${source.id}",
-            )
-            else VodListResult(emptyList(), null)
-        movies.failure?.let { Log.w(TAG, "Movies failed for source ${source.id}: $it") }
-
-        val seriesCategories =
-            if (seriesOn) runCatching { api.seriesCategories(source) }
-                .onFailure { Log.w(TAG, "Series categories failed for source ${source.id}", it) }
-                .getOrDefault(emptyList())
-            else emptyList()
-        val series =
-            if (seriesOn) fetchVodList(
-                categoryIds = seriesCategories.map { it.id },
-                full = { api.series(source) },
-                perCategory = { id ->
-                    api.series(source, id).map { if (it.categoryId == null) it.copy(categoryId = id) else it }
-                },
-                idOf = { it.seriesId },
-                label = "series for source ${source.id}",
-            )
-            else VodListResult(emptyList(), null)
-        series.failure?.let { Log.w(TAG, "Series failed for source ${source.id}: $it") }
-
-        if (movieCategories.isNotEmpty() || seriesCategories.isNotEmpty()) {
-            categoryDao.upsertAll(movieCategories + seriesCategories)
+            // The movie parser, its batches and ID set are out of scope before series starts.
+            val seriesResult = if (seriesOn) {
+                val categories = try {
+                    api.seriesCategories(source)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Series categories failed for source ${source.id}", e)
+                    emptyList()
+                }
+                if (categories.isNotEmpty()) categoryDao.upsertAll(categories)
+                fetchVodBatches<Series>(
+                    categoryIds = categories.map { it.id },
+                    full = { sink -> api.seriesInBatches(source, consume = sink) },
+                    perCategory = { id, sink ->
+                        api.seriesInBatches(source, id) { batch ->
+                            sink(batch.map { if (it.categoryId == null) it.copy(categoryId = id) else it })
+                        }
+                    },
+                    idOf = { it.seriesId },
+                    persist = { seriesDao.upsertAll(it) },
+                )
+            } else VodBatchResult(0, null)
+            seriesResult.failure?.let { Log.w(TAG, "Series failed for source ${source.id}: $it") }
+            Log.i(TAG, "VOD series sync: source=${source.id}, persisted=${seriesResult.count}")
+            VodSyncReport(movieResult.failure, seriesResult.failure)
         }
-        if (movies.items.isNotEmpty()) movieDao.upsertAll(movies.items)
-        if (series.items.isNotEmpty()) seriesDao.upsertAll(series.items)
-        return VodSyncReport(movies.failure, series.failure)
-    }
 
     private suspend fun syncM3u(source: Source, nowUtcMillis: Long): SyncResult {
         // A local playlist never goes near OkHttp: its URL has no host to connect to, and

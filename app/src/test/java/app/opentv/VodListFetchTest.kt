@@ -10,6 +10,7 @@ import app.opentv.data.repo.VodFailure
 import app.opentv.data.repo.VodSyncReport
 import app.opentv.data.repo.describeVodFailure
 import app.opentv.data.repo.fetchVodList
+import app.opentv.data.repo.fetchVodBatches
 import app.opentv.ui.visibleVodFailure
 import com.google.common.truth.Truth.assertThat
 import java.io.IOException
@@ -251,5 +252,81 @@ class VodListFetchTest {
     fun `refusals are sorted apart from other server errors`() {
         assertThat(describeVodFailure(XtreamApi.XtreamException("x", refused = true)).kind)
             .isEqualTo(VodFailure.Kind.REFUSED)
+    }
+
+    @Test
+    fun `streamed batches are persisted before the next batch arrives`() = runBlocking<Unit> {
+        val persisted = mutableListOf<String>()
+        val result = fetchVodBatches<Title>(
+            categoryIds = listOf("a"),
+            full = { sink ->
+                sink(listOf(Title("1", "a")))
+                assertThat(persisted).containsExactly("1")
+                sink(listOf(Title("2", "a")))
+            },
+            perCategory = { _, _ -> error("No fallback expected") },
+            idOf = { it.id },
+            persist = { batch -> persisted.addAll(batch.map { it.id }) },
+        )
+        assertThat(persisted).containsExactly("1", "2").inOrder()
+        assertThat(result.count).isEqualTo(2)
+        assertThat(result.failure).isNull()
+    }
+
+    @Test
+    fun `fallback streams and deduplicates titles after partial full download`() = runBlocking<Unit> {
+        val persisted = mutableListOf<String>()
+        val result = fetchVodBatches<Title>(
+            categoryIds = listOf("a", "b"),
+            full = { sink ->
+                sink(listOf(Title("1", "a")))
+                throw IOException("Disconnected")
+            },
+            perCategory = { category, sink ->
+                sink(listOf(Title("1", category), Title(if (category == "a") "2" else "3", category)))
+            },
+            idOf = { it.id },
+            persist = { batch -> persisted.addAll(batch.map { it.id }) },
+        )
+        assertThat(persisted).containsExactly("1", "2", "3").inOrder()
+        assertThat(result.count).isEqualTo(3)
+        assertThat(result.failure).isNull()
+    }
+
+    @Test
+    fun `one failed category retains committed rows and prevents stamping fresh`() = runBlocking<Unit> {
+        val result = fetchVodBatches<Title>(
+            categoryIds = listOf("a", "b", "c"),
+            full = { throw IOException("Disconnected") },
+            perCategory = { category, sink ->
+                if (category == "b") throw IOException("Disconnected")
+                sink(listOf(Title(category, category)))
+            },
+            idOf = { it.id },
+            persist = {},
+        )
+        assertThat(result.count).isEqualTo(2)
+        assertThat(result.failure?.partial).isTrue()
+        assertThat(VodSyncReport(result.failure, null).canStampFresh).isFalse()
+    }
+
+    @Test
+    fun `database failure is not retried as a provider request`() = runBlocking<Unit> {
+        var fallbackCalls = 0
+        val result = fetchVodBatches<Title>(
+            categoryIds = listOf("a"),
+            full = { sink -> sink(listOf(Title("1", "a"))) },
+            perCategory = { _, _ -> fallbackCalls++ },
+            idOf = { it.id },
+            persist = { error("Database full") },
+        )
+        assertThat(result.count).isEqualTo(0)
+        assertThat(fallbackCalls).isEqualTo(0)
+        assertThat(result.failure?.partial).isTrue()
+    }
+
+    @Test
+    fun `out of memory is not stamped as fresh`() {
+        assertThat(VodSyncReport(VodFailure(VodFailure.Kind.TOO_LARGE), null).canStampFresh).isFalse()
     }
 }
