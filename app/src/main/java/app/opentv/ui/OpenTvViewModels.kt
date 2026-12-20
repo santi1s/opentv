@@ -1354,61 +1354,65 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     private val _seriesGenreRows = MutableStateFlow<List<GenreGroup<Series>>>(emptyList())
     val seriesGenreRows: StateFlow<List<GenreGroup<Series>>> = _seriesGenreRows.asStateFlow()
 
-    /** The (profile, catalogue) the computed rows were last built for — the redundant-reload guard. */
-    private data class HomeFeedsKey(val profileId: Long, val movieCount: Int, val seriesCount: Int)
-
-    @Volatile private var loadedHomeFeeds: HomeFeedsKey? = null
-
-    /** Serialises [loadHomeFeeds] so two near-simultaneous calls (screen open + the profile emit in
-     *  `init`) can't both start the heavy scan — the second waits, sees the guard satisfied, returns.
-     *  MUST be declared before the `init` block below: `activeProfileId` is a StateFlow, so its
-     *  `collect` fires synchronously during construction, and Kotlin initialises properties top to
-     *  bottom — declared after `init`, this mutex would still be null when the first collect runs. */
+    // Home feeds are requested by the corresponding tab, not by ViewModel construction.
+    private var movieHomeRequested = false
+    private var seriesHomeRequested = false
+    private data class MovieHomeKey(val profileId: Long, val count: Int)
+    private var loadedMovieHome: MovieHomeKey? = null
+    private var loadedSeriesCount: Int? = null
     private val homeFeedsMutex = Mutex()
 
     init {
-        // The home feeds are per profile (Recommended) and per catalogue (the genre rows). Rebuild
-        // them when the active profile changes — and once at start. Routed through the guarded
-        // [loadHomeFeeds] so a profile switch triggers exactly one library scan, and re-opening the
-        // tab with the same profile and an unchanged catalogue triggers none. Reads an empty result
-        // until a VOD sync has populated the catalogue; [ensureVodLoaded] re-runs it once one has.
         viewModelScope.launch {
-            settings.activeProfileId.collect { loadHomeFeeds() }
+            combine(settings.activeProfileId, settings.moviesEnabled, settings.seriesEnabled) {
+                    profileId, moviesEnabled, seriesEnabled ->
+                Triple(profileId, moviesEnabled, seriesEnabled)
+            }.collect { loadHomeFeeds() }
         }
     }
 
+    /** Called only when the user opens the corresponding VOD tab. */
+    fun requestHomeFeeds(kind: StreamKind) {
+        when (kind) {
+            StreamKind.MOVIE -> movieHomeRequested = true
+            StreamKind.SERIES -> seriesHomeRequested = true
+            else -> return
+        }
+        loadHomeFeeds()
+    }
+
     /**
-     * Recomputes the computed home rows (Recommended + by-genre) from a SINGLE scan of the library.
-     *
-     * The reactive rows (recently-added, continue-watching) keep themselves current, so this only
-     * covers the computed feeds. On a 20k-title library the old version was the lag: it read the
-     * whole movie table three times over (recommended + movie genres, plus a profile-change reload)
-     * and again on every tab re-open. Now [allMovies]/[allSeries] are read once and reused for the
-     * recommended row and every genre row, off the main thread, and a `(profile, movieCount,
-     * seriesCount)` guard skips the work entirely unless the profile changed or the catalogue grew —
-     * so re-opening Movies/Shows is free and a post-sync refresh still fills the rows in.
+     * Refresh only requested, enabled feeds. Keep the existing count-based cache and
+     * serialize scans so a profile change or post-sync refresh cannot overlap them.
      */
-    fun loadHomeFeeds() {
+    private fun loadHomeFeeds() {
+        if (!movieHomeRequested && !seriesHomeRequested) return
         viewModelScope.launch {
             homeFeedsMutex.withLock {
                 val profileId = settings.activeProfileId.value
-                val movieCount = runCatching { graph.catalogRepository.movieCount() }.getOrDefault(0)
-                val seriesCount = runCatching { graph.catalogRepository.seriesCount() }.getOrDefault(0)
+                if (!settings.moviesEnabled.value) {
+                    loadedMovieHome = null
+                    _recommendedMovies.value = emptyList()
+                    _movieGenreRows.value = emptyList()
+                } else if (movieHomeRequested) {
+                    val count = runCatching { graph.catalogRepository.movieCount() }.getOrNull()
+                    val key = count?.let { MovieHomeKey(profileId, it) }
+                    if (key != null && loadedMovieHome != key) {
+                        loadMovieHomeFeeds(profileId)
+                        loadedMovieHome = key
+                    }
+                }
 
-                // Already built for this profile and this exact catalogue? Then a tab re-open or a
-                // recomposition must not trigger another full-library scan. Only a profile change or
-                // a catalogue whose size moved gets past here.
-                val prev = loadedHomeFeeds
-                if (prev != null && prev.profileId == profileId &&
-                    prev.movieCount == movieCount && prev.seriesCount == seriesCount
-                ) return@withLock
-
-                // Keep the full catalogue scans sequential: a large Movies list should be eligible
-                // for collection before the full Shows list is loaded.
-                loadMovieHomeFeeds(profileId)
-                loadSeriesHomeFeeds()
-
-                loadedHomeFeeds = HomeFeedsKey(profileId, movieCount, seriesCount)
+                if (!settings.seriesEnabled.value) {
+                    loadedSeriesCount = null
+                    _seriesGenreRows.value = emptyList()
+                } else if (seriesHomeRequested) {
+                    val count = runCatching { graph.catalogRepository.seriesCount() }.getOrNull()
+                    if (count != null && loadedSeriesCount != count) {
+                        loadSeriesHomeFeeds()
+                        loadedSeriesCount = count
+                    }
+                }
             }
         }
     }

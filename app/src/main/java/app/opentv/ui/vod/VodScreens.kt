@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.opentv.R
 import app.opentv.core.AppSettings
+import app.opentv.data.model.StreamKind
 import app.opentv.data.model.Category
 import app.opentv.data.model.Movie
 import app.opentv.data.model.Series
@@ -106,7 +107,7 @@ fun MoviesScreen(
     // home rows (recommended, by-genre) on open too — cheap, and covers a library already on disk.
     LaunchedEffect(Unit) {
         if (hasSources) viewModel.ensureVodLoaded()
-        viewModel.loadHomeFeeds()
+        viewModel.requestHomeFeeds(StreamKind.MOVIE)
     }
 
     // null = the curated home rows; a category id = that category's full grid.
@@ -232,7 +233,7 @@ fun SeriesScreen(
 
     LaunchedEffect(Unit) {
         if (hasSources) viewModel.ensureVodLoaded()
-        viewModel.loadHomeFeeds()
+        viewModel.requestHomeFeeds(StreamKind.SERIES)
     }
 
     // Saveable so backing out of a title returns to the category grid, not the home rows.
