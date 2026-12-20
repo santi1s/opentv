@@ -31,6 +31,7 @@ import app.opentv.data.model.SeriesRule
 import app.opentv.data.model.Source
 import app.opentv.data.model.StreamKind
 import app.opentv.data.repo.PrefixRow
+import app.opentv.data.repo.VodFeedRow
 import kotlinx.coroutines.flow.Flow
 
 /** Rows per upsert statement. Keeps a 40,000-channel playlist from building one huge query. */
@@ -689,6 +690,11 @@ interface MovieDao {
     @Query("SELECT * FROM movies ORDER BY addedMillis DESC")
     suspend fun all(): List<Movie>
 
+    /** Primary-key seek: no large cursor or temporary ORDER BY sort, and no plots/URLs/artwork. */
+    @Query("SELECT id, sourceId, genre, rating, addedMillis FROM movies WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun feedPage(afterId: Long, limit: Int): List<VodFeedRow>
+
+
     /** How many movies are on disk. A cheap COUNT the home feeds use to tell "the library grew"
      *  from "same as last time" without loading every row (see VodViewModel.loadHomeFeeds). */
     @Query("SELECT COUNT(*) FROM movies")
@@ -741,6 +747,9 @@ interface MovieDao {
 
     @Query("SELECT * FROM movies WHERE id IN (:ids)")
     suspend fun byIds(ids: List<Long>): List<Movie>
+
+    @Query("SELECT id, sourceId, genre, rating, addedMillis FROM movies WHERE id IN (:ids)")
+    suspend fun feedRowsByIds(ids: List<Long>): List<VodFeedRow>
 
     /** Stream URL is the cross-device key: the same film has the same URL on the same provider. */
     @Query("SELECT * FROM movies WHERE streamUrl = :url LIMIT 1")
@@ -796,6 +805,11 @@ interface SeriesDao {
     @Query("SELECT * FROM series ORDER BY addedMillis DESC")
     suspend fun all(): List<Series>
 
+    /** Primary-key seek: no large cursor or temporary ORDER BY sort, and no plots/URLs/artwork. */
+    @Query("SELECT id, sourceId, genre, rating, addedMillis FROM series WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun feedPage(afterId: Long, limit: Int): List<VodFeedRow>
+
+
     /** How many series are on disk — the cheap "did the library grow" check for the home feeds. */
     @Query("SELECT COUNT(*) FROM series")
     suspend fun count(): Int
@@ -829,6 +843,9 @@ interface SeriesDao {
 
     @Query("SELECT * FROM series WHERE id = :id")
     suspend fun byId(id: Long): Series?
+
+    @Query("SELECT * FROM series WHERE id IN (:ids)")
+    suspend fun byIds(ids: List<Long>): List<Series>
 
     @Query("SELECT * FROM series WHERE sourceId = :sourceId AND seriesId = :seriesId LIMIT 1")
     suspend fun byProviderId(sourceId: Long, seriesId: String): Series?

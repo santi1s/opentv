@@ -1334,8 +1334,8 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     // ---- Netflix-style home rows ----------------------------------------------------------------
     // "Recently added" is reactive: it fills in live as a VOD sync lands. The computed feeds
     // (recommended, by-genre) are held in the StateFlows below and (re)built by [loadHomeFeeds] from
-    // one shared scan of the library — guarded so opening the tab twice, or recomposing, does not
-    // re-scan a 20k-title catalogue; it recomputes only on a profile change or catalogue growth.
+    // bounded metadata pages — guarded against repeated scans on tab re-entry or recomposition.
+    // Profile changes and completed synchronizations invalidate the cached shelves.
 
     val recentlyAddedMovies: StateFlow<List<Movie>> =
         graph.catalogRepository.recentlyAddedMovies()
@@ -1385,7 +1385,7 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
      * Refresh only requested, enabled feeds. Keep the existing count-based cache and
      * serialize scans so a profile change or post-sync refresh cannot overlap them.
      */
-    private fun loadHomeFeeds() {
+    private fun loadHomeFeeds(force: Boolean = false) {
         if (!movieHomeRequested && !seriesHomeRequested) return
         viewModelScope.launch {
             homeFeedsMutex.withLock {
@@ -1397,9 +1397,8 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
                 } else if (movieHomeRequested) {
                     val count = runCatching { graph.catalogRepository.movieCount() }.getOrNull()
                     val key = count?.let { MovieHomeKey(profileId, it) }
-                    if (key != null && loadedMovieHome != key) {
-                        loadMovieHomeFeeds(profileId)
-                        loadedMovieHome = key
+                    if (key != null && (force || loadedMovieHome != key)) {
+                        if (loadMovieHomeFeeds(profileId)) loadedMovieHome = key
                     }
                 }
 
@@ -1408,30 +1407,41 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
                     _seriesGenreRows.value = emptyList()
                 } else if (seriesHomeRequested) {
                     val count = runCatching { graph.catalogRepository.seriesCount() }.getOrNull()
-                    if (count != null && loadedSeriesCount != count) {
-                        loadSeriesHomeFeeds()
-                        loadedSeriesCount = count
+                    if (count != null && (force || loadedSeriesCount != count)) {
+                        if (loadSeriesHomeFeeds()) loadedSeriesCount = count
                     }
                 }
             }
         }
     }
 
-    private suspend fun loadMovieHomeFeeds(profileId: Long) {
-        val movies = runCatching { graph.catalogRepository.allMovies() }.getOrDefault(emptyList())
-        _recommendedMovies.value = runCatching {
-            graph.catalogRepository.recommendedMoviesFrom(movies, profileId)
-        }.getOrDefault(emptyList())
-        _movieGenreRows.value = runCatching {
-            graph.catalogRepository.moviesByGenreFrom(movies)
-        }.getOrDefault(emptyList())
+    private suspend fun loadMovieHomeFeeds(profileId: Long): Boolean {
+        return try {
+            val feeds = graph.catalogRepository.movieHomeFeeds(profileId)
+            if (settings.activeProfileId.value != profileId || !settings.moviesEnabled.value) return false
+            _recommendedMovies.value = feeds.recommended
+            _movieGenreRows.value = feeds.genres
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("VodViewModel", "Could not load movie home feeds", e)
+            false
+        }
     }
 
-    private suspend fun loadSeriesHomeFeeds() {
-        val shows = runCatching { graph.catalogRepository.allSeries() }.getOrDefault(emptyList())
-        _seriesGenreRows.value = runCatching {
-            graph.catalogRepository.seriesByGenreFrom(shows)
-        }.getOrDefault(emptyList())
+    private suspend fun loadSeriesHomeFeeds(): Boolean {
+        return try {
+            val rows = graph.catalogRepository.seriesByGenre()
+            if (!settings.seriesEnabled.value) return false
+            _seriesGenreRows.value = rows
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("VodViewModel", "Could not load series home feeds", e)
+            false
+        }
     }
 
     // Movies + series load on demand — the first time the user opens Movies or Shows — rather than
@@ -1525,8 +1535,8 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
                     if (report == null || report.canStampFresh) settings.setVodSyncedAtMillis(source.id, now)
                 }
             }
-            // The catalogue may have grown — recompute the computed home rows off the fresh data.
-            loadHomeFeeds()
+            // The catalogue may have changed without growing (ratings or genres). Refresh after sync.
+            loadHomeFeeds(force = true)
         } finally {
             _vodLoading.value = false
             vodUiSyncMutex.unlock()
